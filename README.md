@@ -1,24 +1,177 @@
 # authn
 
-Request authentication building blocks for `net/http`, standard library only.
+Request authentication building blocks for `net/http`, standard library only. It defines the `Authenticator` contract, a combinator (`AnyOf`) and a middleware that stores your own auth context in the request context. Credential kinds live in sibling modules ([session](https://github.com/rum-go-framework/session), [apikey](https://github.com/rum-go-framework/apikey)) and only implement `Authenticator`.
 
-- `Authenticator` recognises the caller: a zero `Subject` with a nil error means "no credentials of this kind", a non-nil error means "credentials present but invalid".
-- `AnyOf` tries authenticators in order; the first subject wins and the first error stops the search.
-- `Middleware` turns a `Subject` into your own auth context and stores it in the request context; `From` reads it back.
+Use it to answer "who is calling?". It does not decide what the caller may do (authorization), does not issue credentials, and does no CSRF or rate limiting.
 
-```go
-type UserCtx struct{ ID string }
+## Install
 
-build := func(ctx context.Context, s authn.Subject) (UserCtx, error) {
-	// Look the user up; wrap authn.ErrUnauthenticated for suspended/deleted accounts (-> 401).
-	return UserCtx{ID: s.ID}, nil
-}
-
-auth := authn.AnyOf(session.NewAuthenticator(sm), apikey.NewAuthenticator("myapp", keys))
-mux.Handle("/api/", authn.Middleware(auth, build, true)(api))
-
-// in a handler
-u, ok := authn.From[UserCtx](r.Context())
+```sh
+go get github.com/rum-go-framework/authn
 ```
 
-Responses are `401`/`500` with the standard status text; internal errors are never echoed.
+## Usage
+
+```go
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/rum-go-framework/authn"
+)
+
+// UserCtx is the application's auth context. authn stores whatever type you pick.
+type UserCtx struct{ ID string }
+
+func main() {
+	// Any credential kind is an Authenticator. This one reads a made-up header.
+	header := authn.AuthenticatorFunc(func(r *http.Request) (authn.Subject, error) {
+		tok := r.Header.Get("X-Demo-Token")
+		switch tok {
+		case "":
+			return authn.Subject{}, nil // nothing presented: let others try
+		case "secret":
+			return authn.Subject{Method: "demo", ID: "u1"}, nil
+		}
+		return authn.Subject{}, authn.ErrUnauthenticated // presented but invalid
+	})
+
+	// build runs only for authenticated subjects: load the user and apply
+	// account policy. Wrap ErrUnauthenticated for suspended/deleted accounts (401).
+	build := func(ctx context.Context, s authn.Subject) (UserCtx, error) {
+		return UserCtx{ID: s.ID}, nil
+	}
+
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, ok := authn.From[UserCtx](r.Context())
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized) // only reachable if required=false
+			return
+		}
+		w.Write([]byte("hello " + u.ID))
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle("/api/", authn.Middleware(header, build, true)(api))
+	http.ListenAndServe(":8080", mux)
+}
+```
+
+Combining the sibling modules:
+
+```go
+auth := authn.AnyOf(
+	session.NewAuthenticator(sm),                  // cookie session, sm is a *scs.SessionManager
+	apikey.NewAuthenticator("myapp", keyStore),    // Authorization: Bearer myapp_...
+)
+handler := sm.LoadAndSave(authn.Middleware(auth, build, true)(api)) // LoadAndSave must be outermost
+```
+
+## API
+
+| Name | Purpose |
+| --- | --- |
+| `Subject{Method, ID string}` | Who the caller is. `Method` namespaces `ID`: the same string can be a user for one method and a device for another. |
+| `Subject.IsZero()` | True when there is no identity (both fields empty). |
+| `Authenticator` | `Authenticate(r *http.Request) (Subject, error)`. |
+| `AuthenticatorFunc` | Adapts a function to `Authenticator`. |
+| `AnyOf(a ...Authenticator)` | Tries authenticators in order. |
+| `Middleware[C](a, build, required)` | Authenticates, builds your context `C`, stores it, calls the next handler. |
+| `From[C](ctx)` | Returns the `C` stored by `Middleware` and whether it was present. |
+| `ErrUnauthenticated` | Sentinel for "credential or account not acceptable". |
+
+### The Authenticator contract
+
+| Return | Meaning |
+| --- | --- |
+| zero `Subject`, `nil` | No credentials of this kind were presented. Another authenticator may try. |
+| non-zero `Subject`, `nil` | Authenticated. |
+| any error | Credentials were presented but are invalid (or could not be checked). |
+
+### AnyOf
+
+The first non-zero `Subject` wins. The first error stops the search and is returned: invalid credentials never fall through to another method. With no authenticators, or when all report "nothing presented", it returns a zero `Subject` and `nil`.
+
+### Middleware
+
+```go
+func Middleware[C any](a Authenticator, build func(ctx context.Context, s Subject) (C, error), required bool) func(http.Handler) http.Handler
+```
+
+| Situation | Result |
+| --- | --- |
+| `a` returns any error | `401`, `next` not called |
+| zero `Subject`, `required` is true | `401` |
+| zero `Subject`, `required` is false | `next` is called with no value in the context |
+| `build` returns an error wrapping `ErrUnauthenticated` | `401` |
+| `build` returns any other error | `500` |
+| success | `next` is called with `C` in the context |
+
+Responses use the standard status text (`http.Error`) and never include error text, so internal details do not leak. The middleware does not log the error either; log inside your authenticator or `build` if you need that. No `WWW-Authenticate` header is set.
+
+`From` is keyed by the type `C`: `From[UserCtx]` only finds a value stored by a `Middleware[UserCtx]`. Two middlewares using the same `C` on one request overwrite each other; use distinct types if you need both.
+
+## Concurrency
+
+Authenticators and the middleware are called concurrently, one call per request, and hold no state. Your `Authenticator` and `build` must be safe for concurrent use. Use `r.Context()` for I/O so a cancelled request stops the lookup.
+
+## Anti-patterns
+
+**Mixing up "absent" and "invalid".** Returning an error when the header is simply missing breaks `AnyOf` (the next method never runs). Returning a zero `Subject` and `nil` for a bad credential turns a forged token into an anonymous request, which passes with `required` false.
+
+```go
+// Wrong: bad token treated as anonymous.
+if !valid(tok) {
+	return authn.Subject{}, nil
+}
+
+// Right: absent -> zero Subject; present but bad -> error.
+if tok == "" {
+	return authn.Subject{}, nil
+}
+if !valid(tok) {
+	return authn.Subject{}, authn.ErrUnauthenticated
+}
+```
+
+**Returning a `Subject` with an empty `ID`.** `Subject{Method: "x"}` is not zero, so it counts as authenticated and `build` receives it. Check the ID before constructing the `Subject`, as the apikey authenticator does for a store that returns no owner.
+
+**Ignoring `ok` from `From`.** With `required` false (or if the handler is mounted outside the middleware) there is no value, and you get the zero `C`. Treat `!ok` as anonymous, never as a default user.
+
+```go
+// Wrong: zero UserCtx may pass an "ID == ''" check by accident.
+u, _ := authn.From[UserCtx](r.Context())
+
+// Right
+u, ok := authn.From[UserCtx](r.Context())
+if !ok {
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+	return
+}
+```
+
+**Using `required=false` as the only gate.** It lets anonymous requests through by design. Protect sensitive routes with `required=true` or an explicit `From` check.
+
+**Reading identity from elsewhere.** Authorize on the `C` built from `Subject` (and `Subject.Method` if IDs overlap), not on raw headers, cookies or form fields.
+
+**Assuming order does not matter.** `AnyOf` is first-match-wins. A request with a valid session cookie and a bad API key authenticates as the session if the session authenticator is listed first (the key is never checked), and is rejected with `401` if the apikey authenticator is listed first. Pick the order deliberately.
+
+**Expecting `build` errors to be forgiven.** Return `ErrUnauthenticated` (wrapped is fine) for account-level rejections such as suspended users; any other error is a `500`.
+
+**Expecting infrastructure errors to be `5xx`.** Every error from `Authenticate`, including a failed store lookup in the apikey authenticator, becomes `401`. Distinguish them inside your authenticator (for example by logging) if that matters.
+
+**Relying on authn for CSRF.** Cookie sessions are sent automatically by browsers; authn does no CSRF protection.
+
+## Testing
+
+There are no test helpers; `AuthenticatorFunc` is enough to stub one:
+
+```go
+stub := authn.AuthenticatorFunc(func(*http.Request) (authn.Subject, error) {
+	return authn.Subject{Method: "test", ID: "u1"}, nil
+})
+h := authn.Middleware(stub, build, true)(api)
+h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+```
