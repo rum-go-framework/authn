@@ -99,7 +99,9 @@ func TestMiddleware(t *testing.T) {
 		wantCalled bool
 		wantCtx    bool
 	}{
-		{"auth error", fixed(authn.Subject{}, secret), okBuild, false, 401, false, false},
+		{"auth unauthenticated", fixed(authn.Subject{}, fmt.Errorf("bad key: %w", authn.ErrUnauthenticated)), okBuild, false, 401, false, false},
+		{"auth infrastructure error", fixed(authn.Subject{}, secret), okBuild, true, 500, false, false},
+		{"empty ID with method", fixed(authn.Subject{Method: "x"}, nil), okBuild, false, 500, false, false},
 		{"anonymous required", fixed(authn.Subject{}, nil), okBuild, true, 401, false, false},
 		{"anonymous optional", fixed(authn.Subject{}, nil), okBuild, false, 200, true, false},
 		{"authenticated", fixed(s, nil), okBuild, true, 200, true, true},
@@ -155,4 +157,30 @@ func TestFromIsTypedPerContextType(t *testing.T) {
 			}
 		}))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+}
+
+func TestAnyOfRejectsEmptyID(t *testing.T) {
+	_, err := authn.AnyOf(fixed(authn.Subject{Method: "x"}, nil)).Authenticate(httptest.NewRequest("GET", "/", nil))
+	if err == nil || errors.Is(err, authn.ErrUnauthenticated) {
+		t.Errorf("err = %v, want a non-ErrUnauthenticated error", err)
+	}
+}
+
+func TestPanicsOnNil(t *testing.T) {
+	build := func(context.Context, authn.Subject) (userCtx, error) { return userCtx{}, nil }
+	tests := map[string]func(){
+		"AnyOf entry":      func() { authn.AnyOf(fixed(authn.Subject{}, nil), nil) },
+		"Middleware auth":  func() { authn.Middleware[userCtx](nil, build, true) },
+		"Middleware build": func() { authn.Middleware[userCtx](fixed(authn.Subject{}, nil), nil, true) },
+	}
+	for name, f := range tests {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("did not panic")
+				}
+			}()
+			f()
+		})
+	}
 }

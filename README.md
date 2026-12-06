@@ -80,7 +80,7 @@ handler := sm.LoadAndSave(authn.Middleware(auth, build, true)(api)) // LoadAndSa
 | `AnyOf(a ...Authenticator)` | Tries authenticators in order. |
 | `Middleware[C](a, build, required)` | Authenticates, builds your context `C`, stores it, calls the next handler. |
 | `From[C](ctx)` | Returns the `C` stored by `Middleware` and whether it was present. |
-| `ErrUnauthenticated` | Sentinel for "credential or account not acceptable". |
+| `ErrUnauthenticated` | Sentinel for "credential or account not acceptable". Only errors wrapping it become `401`. |
 
 ### The Authenticator contract
 
@@ -88,7 +88,10 @@ handler := sm.LoadAndSave(authn.Middleware(auth, build, true)(api)) // LoadAndSa
 | --- | --- |
 | zero `Subject`, `nil` | No credentials of this kind were presented. Another authenticator may try. |
 | non-zero `Subject`, `nil` | Authenticated. |
-| any error | Credentials were presented but are invalid (or could not be checked). |
+| error wrapping `ErrUnauthenticated` | Credentials were presented but are not acceptable (`401`). |
+| any other error | The credentials could not be checked, for example a store outage (`500`). |
+
+A `Subject` with a `Method` but an empty `ID` is invalid: `AnyOf` and `Middleware` treat it as an error (`500`, not `401`), because it signals a buggy authenticator rather than a bad credential. `AnyOf` and `Middleware` panic on a nil authenticator (or nil `build`), which is a programmer error.
 
 ### AnyOf
 
@@ -102,7 +105,9 @@ func Middleware[C any](a Authenticator, build func(ctx context.Context, s Subjec
 
 | Situation | Result |
 | --- | --- |
-| `a` returns any error | `401`, `next` not called |
+| `a` returns an error wrapping `ErrUnauthenticated` | `401`, `next` not called |
+| `a` returns any other error | `500`, `next` not called |
+| `a` returns a `Subject` with a `Method` but an empty `ID` | `500`, `next` not called |
 | zero `Subject`, `required` is true | `401` |
 | zero `Subject`, `required` is false | `next` is called with no value in the context |
 | `build` returns an error wrapping `ErrUnauthenticated` | `401` |
@@ -136,7 +141,7 @@ if !valid(tok) {
 }
 ```
 
-**Returning a `Subject` with an empty `ID`.** `Subject{Method: "x"}` is not zero, so it counts as authenticated and `build` receives it. Check the ID before constructing the `Subject`, as the apikey authenticator does for a store that returns no owner.
+**Returning a `Subject` with an empty `ID`.** `Subject{Method: "x"}` is not zero, but it is nobody: `AnyOf` and `Middleware` reject it with an error (`500`). Check the ID before constructing the `Subject`, as the apikey authenticator does for a store that returns no owner.
 
 **Ignoring `ok` from `From`.** With `required` false (or if the handler is mounted outside the middleware) there is no value, and you get the zero `C`. Treat `!ok` as anonymous, never as a default user.
 
@@ -160,7 +165,7 @@ if !ok {
 
 **Expecting `build` errors to be forgiven.** Return `ErrUnauthenticated` (wrapped is fine) for account-level rejections such as suspended users; any other error is a `500`.
 
-**Expecting infrastructure errors to be `5xx`.** Every error from `Authenticate`, including a failed store lookup in the apikey authenticator, becomes `401`. Distinguish them inside your authenticator (for example by logging) if that matters.
+**Wrapping infrastructure errors in `ErrUnauthenticated`.** Only errors that wrap `ErrUnauthenticated` become `401`; a failed store lookup answers `500`, so clients do not rotate good credentials during an outage and monitoring sees the failure. Do not wrap a store error with `ErrUnauthenticated` to "fail closed": any non-nil error already fails closed.
 
 **Relying on authn for CSRF.** Cookie sessions are sent automatically by browsers; authn does no CSRF protection.
 
